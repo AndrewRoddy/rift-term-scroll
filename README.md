@@ -2,15 +2,19 @@
 
 Move through a terminal's output like a buffer, the way Neovim does.
 
-Press `<A-a>` in terminal-normal mode. If `<A-a>` is also your key for leaving
-terminal mode (`rift.map("t", "<A-a>", "terminal:exit")`), that's `<A-a>` twice
-from the terminal: once for plain terminal-normal mode, again for this. Its whole history (up to rift's 10,000 lines)
-opens as a buffer in the same window, where every motion, search, Visual mode
+Press `<A-a>` in the terminal (or in terminal-normal mode). Its whole history
+(up to rift's 10,000 lines) opens as a buffer in the same window, where every motion, search, Visual mode
 and yank works. Press `i` to go back to the live terminal and keep typing.
 
 The buffer is a copy that's kept up to date: every 100 ms, new output is
-added to it. With the cursor on the last line it follows the output; anywhere
-else the cursor stays put.
+added to it. With the cursor on the last line of text it follows the output;
+anywhere else the cursor stays put.
+
+The copy ends in 6 blank lines (`bottom_pad`). At the bottom they stay on
+screen, so the text sits 6 lines up from the window's edge, and output
+arriving while you read doesn't shift the view as much. Opening from the live
+terminal starts you there, and so does `G` (or `j` past the text): the cursor
+stays on the last line of text, off the blank lines.
 
 - Updates wait while you're in Visual mode, typing a command or search, or
   halfway through an operator, and for a second after Visual mode.
@@ -25,7 +29,7 @@ else the cursor stays put.
 
 ## Without the copy
 
-Leaving terminal mode makes no copy.
+Leaving terminal mode another way (rift's `<C-\>`) makes no copy.
 In terminal-normal mode this plugin adds:
 
 | Key | Does |
@@ -51,6 +55,7 @@ doesn't capture the mouse wheel.
   edge_scroll = true,               -- k/j scroll at the top/bottom row
   buffer_key = "<A-a>",             -- opens the history; false to disable
   update_ms = 100,                  -- how often the copy is updated
+  bottom_pad = 6,                   -- blank lines under the copy's text; 0 for none
   jump = true,                      -- gg / G; false to disable
   colors = true,                    -- copy the terminal's colors; false for plain text
   jump_steps = 500,                 -- 20-line pages gg / G scroll
@@ -74,4 +79,4 @@ then add rift-term-scroll to your `plugins.lua` spec:
 Run `:PluginSync` to clone it.
 
 Tested with rift 0.8.0 (`bash tests/buffer.sh`, `bash tests/live.sh`,
-`bash tests/colors.sh`).
+`bash tests/colors.sh`, `bash tests/pad.sh`).

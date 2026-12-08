@@ -1,9 +1,8 @@
 -- rift-term-scroll: move through a terminal's output like a buffer, the way
 -- Neovim's terminal-normal mode does.
 --
--- Alt+a (`buffer_key`) in terminal-normal mode (Alt+a twice, if it's also
--- what leaves terminal mode) copies the terminal's whole history into a
--- scratch buffer and shows that in the terminal's window, updating it as
+-- Alt+a (`buffer_key`), in terminal or terminal-normal mode, copies the
+-- terminal's whole history into a scratch buffer and shows that in the terminal's window, updating it as
 -- the shell prints more. Every motion, search, Visual mode and yank works
 -- there because it's an ordinary buffer. `i` (or anything else that enters
 -- Insert mode) goes back to the live terminal and deletes the copy.
@@ -17,9 +16,10 @@ local M = {
   api_level = 1,
   options = {
     edge_scroll = { type = "boolean", default = true, desc = "`k` on the top row and `j` on the bottom row scroll the history" },
-    buffer_key = { type = "string", default = "<A-a>", desc = "Opens the history as a buffer, from terminal-normal mode (\"\" for none)" },
+    buffer_key = { type = "string", default = "<A-a>", desc = "Opens the history as a buffer, from terminal or terminal-normal mode (\"\" for none)" },
     update_ms = { type = "integer", default = 100, desc = "How often the open copy is brought up to date, in ms" },
     jump = { type = "boolean", default = true, desc = "`gg` / `G` scroll to the top / bottom of the history" },
+    bottom_pad = { type = "integer", default = 6, desc = "Blank lines below the copy's text; at the bottom they stay on screen, so the text sits that far up" },
     colors = { type = "boolean", default = true, desc = "The copy keeps the terminal's colors and bold / italic / underline" },
     keys = {
       type = "table",
@@ -92,6 +92,7 @@ function M.bottom() jump(-1) end
 local view
 local update_ms = 100
 local colors = true
+local pad = 6
 local NS = "rift-term-scroll"
 local mode = "normal"  -- from ModeChanged, which tells operator-pending apart
 
@@ -116,6 +117,7 @@ local function read_all(term)
   end
   local keep = math.max(info.cursor.row, 1)
   while #lines > keep and lines[#lines] == "" do lines[#lines] = nil end
+  for _ = 1, pad do lines[#lines + 1] = "" end
   return lines, info, spans
 end
 
@@ -151,6 +153,17 @@ local function paint(buf, lines, spans, from, to)
   end
 end
 
+-- The bottom of the copy in `win`: the cursor on the last line of text, and
+-- the `pad` blank lines under it on screen.
+local function to_bottom(win, n)
+  local last = math.max(n - pad, 1)
+  win:set_cursor({ row = last, col = 0 })
+  local height = win:info().height
+  -- set_scroll's top is a 1-based row. A window shorter than the padding
+  -- still shows the cursor.
+  win:set_scroll(math.max(1, math.min(n - height + 1, last)), 0)
+end
+
 -- Puts `lines` in the copy, changing only what's different, and keeps the
 -- cursor where it was (or follows the end, if it was on the last line).
 local function show(lines, spans)
@@ -177,13 +190,13 @@ local function show(lines, spans)
     end
     local win = rift.win()
     local cur = win:cursor()
-    local follow = cur.row >= #old
+    local follow = cur.row >= #old - pad
     local top, left = win:scroll()
     buf:set_lines(first, last_old, table.move(lines, first, last_new, 1, {}))
     paint(buf, lines, spans, first, last_new)
     -- Replacing lines moves the cursor to the end of the new text.
     if follow then
-      win:set_cursor({ row = #lines, col = 0 })
+      to_bottom(win, #lines)
     else
       local row = math.min(cur.row, #lines)
       win:set_cursor({ row = row, col = math.min(cur.col, #lines[row]) })
@@ -230,7 +243,7 @@ local function screen_top(lines, screen, info)
   return bottom
 end
 
--- Alt+a in terminal-normal mode.
+-- Alt+a in terminal or terminal-normal mode.
 function M.open()
   local term_buf = rift.buf()
   local term = rift.term.of(term_buf)
@@ -252,13 +265,17 @@ function M.open()
   -- Line numbers would push full-width lines past the edge of the window.
   win:set_opt("number", false)
   local row = math.max(1, math.min(top + cur.row, #lines))
+  -- On the last line of text (where the shell's cursor is, coming from
+  -- terminal mode): start at the bottom, as it'll be once output arrives.
+  local bottom = row >= #lines - pad
   -- buf:show is queued: until it's applied the window still holds the
   -- terminal, and set_cursor would check the position against the terminal's
   -- lines ("position out of range" when that row is shorter there).
   rift.schedule(function()
     if not valid(win) or not valid(buf) or win:buf().id ~= buf.id then return end
+    if bottom then return to_bottom(win, #lines) end
     win:set_cursor({ row = row, col = math.min(cur.col, #(lines[row] or "")) })
-    win:set_scroll(top, 0)
+    win:set_scroll(top + 1, 0) -- `top` rows above; set_scroll is 1-based
   end)
 end
 
@@ -278,6 +295,7 @@ function M.back()
 end
 
 local function setup_buffer(key)
+  rift.map.set("t", key, M.open, { desc = "Open the terminal's history as a buffer" })
   rift.map.set("tn", key, M.open, { desc = "Open the terminal's history as a buffer" })
   rift.cmd.register("TermScrollOpen", M.open, { desc = "Open the terminal's history as a buffer" })
   rift.cmd.register("TermScrollBack", M.back, { desc = "Go back to the live terminal" })
@@ -287,6 +305,15 @@ local function setup_buffer(key)
     if view and ev.to == "insert" and rift.buf().id == view.buf.id then
       rift.schedule(M.back)
     end
+  end)
+  -- The blank lines at the end aren't a place to be: G, or j past the text,
+  -- lands on the last line of text, with the blank lines under it on screen.
+  -- Visual mode and operators (VG, dG) can still reach them.
+  rift.event.on("CursorMoved", function(ev)
+    if not view or mode ~= "normal" or pad == 0 then return end
+    if ev.buf.id ~= view.buf.id or rift.buf().id ~= view.buf.id then return end
+    local lines = view.buf:info().line_count
+    if ev.row > lines - pad and lines > pad then to_bottom(rift.win(), lines) end
   end)
   rift.event.on("TermOutput", function(ev)
     if view and ev.buf.id == view.term.id then view.dirty = true end
@@ -298,6 +325,7 @@ function M.setup(opts)
   edge_scroll = opts.edge_scroll
   update_ms = opts.update_ms
   colors = opts.colors
+  pad = math.max(opts.bottom_pad, 0)
 
   for k, action in pairs(opts.keys) do
     if action then rift.map.set("tn", k, action) end
