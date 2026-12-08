@@ -88,8 +88,9 @@ function M.bottom() jump(-1) end
 -- The history as a buffer
 ---------------------------------------------------------------------------
 
--- The open copy, or nil. buf, term: Buf handles. lines: what's in the copy.
-local view
+-- The open copies, by the copy's buffer id: one per window that has one.
+-- buf, term: Buf handles. win: the window it opened in. lines: what's in it.
+local views = {}
 local update_ms = 100
 local colors = true
 local pad = 6
@@ -165,8 +166,8 @@ local function to_bottom(win, n)
 end
 
 -- Puts `lines` in the copy, changing only what's different, and keeps the
--- cursor where it was (or follows the end, if it was on the last line).
-local function show(lines, spans)
+-- cursor in `win` where it was (or follows the end, if it was on the last line).
+local function show(view, win, lines, spans)
   local buf = view.buf
   local old = view.lines
   if buf:info().line_count ~= #old then old = buf:lines() end -- it was edited
@@ -188,7 +189,6 @@ local function show(lines, spans)
         last_old, last_new = last_old + 1, last_new + 1
       end
     end
-    local win = rift.win()
     local cur = win:cursor()
     local follow = cur.row >= #old - pad
     local top, left = win:scroll()
@@ -210,20 +210,31 @@ local function valid(h)
   return h and h:is_valid()
 end
 
--- Only in Normal mode: a selection, a search or an operator shouldn't have
--- text change under it.
-local function tick()
-  if not view then return end
-  if not valid(view.buf) then
-    view = nil
-    return
+-- A window that shows `buf`, or nil.
+local function shown_in(buf)
+  for _, w in ipairs(rift.win.list()) do
+    if w:buf().id == buf.id then return w end
   end
-  if not view.dirty or mode ~= "normal" or rift.buf().id ~= view.buf.id then return end
-  local term = rift.term.of(view.term)
-  if not term then return end
-  view.dirty = false
-  local lines, _, spans = read_all(term)
-  show(lines, spans)
+end
+
+-- Each copy that's on screen. In the window you're in, only in Normal mode: a
+-- selection, a search or an operator shouldn't have text change under it.
+local function tick()
+  for id, view in pairs(views) do
+    if not valid(view.buf) then
+      views[id] = nil
+    elseif view.dirty then
+      local win = view.win
+      if not valid(win) or win:buf().id ~= id then win = shown_in(view.buf) end
+      local term = rift.term.of(view.term)
+      if win and term and (win.id ~= rift.win().id or mode == "normal") then
+        view.win = win
+        view.dirty = false
+        local lines, _, spans = read_all(term)
+        show(view, win, lines, spans)
+      end
+    end
+  end
 end
 
 -- Where the screen's top row is in `lines`: the place where the rows now
@@ -257,9 +268,17 @@ function M.open()
   local top = screen_top(lines, screen, info)
 
   rift.action.run("terminal:exit")
-  if view and valid(view.buf) then view.buf:close({ force = true }) end
+  -- A copy this window had before, if you left it some other way than going
+  -- back: unless another window shows it, it's no use now. Copies in other
+  -- windows stay.
+  for id, v in pairs(views) do
+    if v.win.id == win.id and (not valid(v.buf) or not shown_in(v.buf)) then
+      if valid(v.buf) then v.buf:close({ force = true }) end
+      views[id] = nil
+    end
+  end
   local buf = rift.buf.create({ scratch = true, name = "terminal history", lines = lines })
-  view = { buf = buf, term = term_buf, lines = lines, dirty = false }
+  views[buf.id] = { buf = buf, term = term_buf, win = win, lines = lines, dirty = false }
   paint(buf, lines, spans, 1, #lines)
   buf:show(win)
   -- Line numbers would push full-width lines past the edge of the window.
@@ -281,9 +300,9 @@ end
 
 -- Back to the live terminal, ready to type.
 function M.back()
-  if not view or rift.buf().id ~= view.buf.id then return end
-  local v = view
-  view = nil
+  local v = views[rift.buf().id]
+  if not v then return end
+  views[v.buf.id] = nil
   rift.action.run("mode:normal")
   if not valid(v.term) then
     rift.notify("That terminal has closed", "info")
@@ -302,7 +321,7 @@ local function setup_buffer(key)
   -- However Insert mode is entered (i, a, o, c...), it goes back.
   rift.event.on("ModeChanged", function(ev)
     mode = ev.to
-    if view and ev.to == "insert" and rift.buf().id == view.buf.id then
+    if ev.to == "insert" and views[rift.buf().id] then
       rift.schedule(M.back)
     end
   end)
@@ -310,13 +329,15 @@ local function setup_buffer(key)
   -- lands on the last line of text, with the blank lines under it on screen.
   -- Visual mode and operators (VG, dG) can still reach them.
   rift.event.on("CursorMoved", function(ev)
-    if not view or mode ~= "normal" or pad == 0 then return end
-    if ev.buf.id ~= view.buf.id or rift.buf().id ~= view.buf.id then return end
+    local view = views[ev.buf.id]
+    if not view or mode ~= "normal" or pad == 0 or rift.buf().id ~= ev.buf.id then return end
     local lines = view.buf:info().line_count
     if ev.row > lines - pad and lines > pad then to_bottom(rift.win(), lines) end
   end)
   rift.event.on("TermOutput", function(ev)
-    if view and ev.buf.id == view.term.id then view.dirty = true end
+    for _, view in pairs(views) do
+      if ev.buf.id == view.term.id then view.dirty = true end
+    end
   end)
   rift.timer.start(update_ms, tick, { ["repeat"] = true })
 end

@@ -24,6 +24,8 @@ stays on the last line of text, off the blank lines.
   and reversed text. Trailing spaces are trimmed, so a background color that
   runs past the end of the text stops where the text does.
 - Edits to it do nothing to the terminal, and it's deleted when you go back.
+- Each window gets its own copy, of its own terminal: opening one leaves the
+  copies in other windows alone, and they keep updating.
 - Anything that enters Insert mode (`i`, `a`, `o`, `c`) goes back.
 - Full-screen programs (vim, htop) have no history, so you get their screen.
 
@@ -79,4 +81,5 @@ then add rift-term-scroll to your `plugins.lua` spec:
 Run `:PluginSync` to clone it.
 
 Tested with rift 0.8.0 (`bash tests/buffer.sh`, `bash tests/live.sh`,
-`bash tests/colors.sh`, `bash tests/pad.sh`).
+`bash tests/colors.sh`, `bash tests/pad.sh`,
+`bash tests/multi.sh`).
