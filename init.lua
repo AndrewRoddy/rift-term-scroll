@@ -13,13 +13,14 @@
 -- terminal-normal mode ("tn"), and `k` / `j` scroll at the screen's edges.
 local M = {
   name = "rift-term-scroll",
-  version = "0.2.0",
+  version = "0.3.0",
   api_level = 1,
   options = {
     edge_scroll = { type = "boolean", default = true, desc = "`k` on the top row and `j` on the bottom row scroll the history" },
     buffer_key = { type = "string", default = "<A-a>", desc = "Opens the history as a buffer, from terminal-normal mode (\"\" for none)" },
     update_ms = { type = "integer", default = 100, desc = "How often the open copy is brought up to date, in ms" },
     jump = { type = "boolean", default = true, desc = "`gg` / `G` scroll to the top / bottom of the history" },
+    colors = { type = "boolean", default = true, desc = "The copy keeps the terminal's colors and bold / italic / underline" },
     keys = {
       type = "table",
       merge = "shallow",
@@ -90,32 +91,69 @@ function M.bottom() jump(-1) end
 -- The open copy, or nil. buf, term: Buf handles. lines: what's in the copy.
 local view
 local update_ms = 100
+local colors = true
+local NS = "rift-term-scroll"
 local mode = "normal"  -- from ModeChanged, which tells operator-pending apart
 
 -- Term:lines returns at most 5000 rows a call.
 local CHUNK = 5000
 
 -- The terminal's whole text: history, then the screen. Trailing spaces go,
--- and so do the blank rows below the shell's cursor.
+-- and so do the blank rows below the shell's cursor. `spans[i]` is line i's
+-- colored runs (TermSpan), or nil.
 local function read_all(term)
   local info = term:info()
-  local lines = {}
+  local lines, spans = {}, {}
   local first = 1
   while first <= info.lines do
     local last = math.min(first + CHUNK - 1, info.lines)
     for _, l in ipairs(term:lines(first, last, { limit = CHUNK })) do
-      lines[#lines + 1] = (l.text:gsub("%s+$", ""))
+      local n = #lines + 1
+      lines[n] = (l.text:gsub("%s+$", ""))
+      if colors and l.spans[1] then spans[n] = l.spans end
     end
     first = last + 1
   end
   local keep = math.max(info.cursor.row, 1)
   while #lines > keep and lines[#lines] == "" do lines[#lines] = nil end
-  return lines, info
+  return lines, info, spans
+end
+
+-- TermSpan -> decorate style. The terminal and rift name two flags apart.
+local function style_of(sp)
+  return {
+    fg = sp.fg, bg = sp.bg,
+    bold = sp.bold, italic = sp.italic, underline = sp.underline,
+    reverse = sp.inverse, strike = sp.strikethrough,
+  }
+end
+
+-- Colors rows `from`..`to` of the copy. Their text was just put there, so
+-- nothing of ours is on them: rift drops a highlight whose text is replaced,
+-- and moves the ones on lines that weren't touched.
+local function paint(buf, lines, spans, from, to)
+  if not colors then return end
+  for row = from, to do
+    local list = spans[row]
+    if list then
+      local len = #lines[row]
+      for _, sp in ipairs(list) do
+        -- Trimmed trailing spaces take the end of a run with them.
+        local stop = math.min(sp.stop, len)
+        if sp.start < stop then
+          buf:decorate(NS, {
+            start = { row = row, col = sp.start },
+            stop = { row = row, col = stop },
+          }, style_of(sp))
+        end
+      end
+    end
+  end
 end
 
 -- Puts `lines` in the copy, changing only what's different, and keeps the
 -- cursor where it was (or follows the end, if it was on the last line).
-local function show(lines)
+local function show(lines, spans)
   local buf = view.buf
   local old = view.lines
   if buf:info().line_count ~= #old then old = buf:lines() end -- it was edited
@@ -142,6 +180,7 @@ local function show(lines)
     local follow = cur.row >= #old
     local top, left = win:scroll()
     buf:set_lines(first, last_old, table.move(lines, first, last_new, 1, {}))
+    paint(buf, lines, spans, first, last_new)
     -- Replacing lines moves the cursor to the end of the new text.
     if follow then
       win:set_cursor({ row = #lines, col = 0 })
@@ -170,7 +209,8 @@ local function tick()
   local term = rift.term.of(view.term)
   if not term then return end
   view.dirty = false
-  show((read_all(term)))
+  local lines, _, spans = read_all(term)
+  show(lines, spans)
 end
 
 -- Where the screen's top row is in `lines`: the place where the rows now
@@ -200,13 +240,14 @@ function M.open()
   -- What's on screen now, scrolled up or not.
   local screen = term_buf:lines()
   for i, l in ipairs(screen) do screen[i] = (l:gsub("%s+$", "")) end
-  local lines, info = read_all(term)
+  local lines, info, spans = read_all(term)
   local top = screen_top(lines, screen, info)
 
   rift.action.run("terminal:exit")
   if view and valid(view.buf) then view.buf:close({ force = true }) end
   local buf = rift.buf.create({ scratch = true, name = "terminal history", lines = lines })
   view = { buf = buf, term = term_buf, lines = lines, dirty = false }
+  paint(buf, lines, spans, 1, #lines)
   buf:show(win)
   -- Line numbers would push full-width lines past the edge of the window.
   win:set_opt("number", false)
@@ -256,6 +297,7 @@ end
 function M.setup(opts)
   edge_scroll = opts.edge_scroll
   update_ms = opts.update_ms
+  colors = opts.colors
 
   for k, action in pairs(opts.keys) do
     if action then rift.map.set("tn", k, action) end

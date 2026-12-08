@@ -16,7 +16,9 @@ else the cursor stays put.
   halfway through an operator, and for a second after Visual mode.
 - A burst of output (more than 3 pages between updates) flashes the terminal's
   scrolling on screen, at most twice a second.
-- It has no colors: rift doesn't let plugins read a terminal's colors.
+- It keeps the terminal's colors, and bold, italic, underline, strikethrough
+  and reversed text. Trailing spaces are trimmed, so a background color that
+  runs past the end of the text stops where the text does.
 - Edits to it do nothing to the terminal, and it's deleted when you go back.
 - Anything that enters Insert mode (`i`, `a`, `o`, `c`) goes back.
 - Full-screen programs (vim, htop) have no history, so you get their screen.
@@ -50,6 +52,7 @@ doesn't capture the mouse wheel.
   buffer_key = "<A-a>",             -- opens the history; false to disable
   update_ms = 100,                  -- how often the copy is updated
   jump = true,                      -- gg / G; false to disable
+  colors = true,                    -- copy the terminal's colors; false for plain text
   jump_steps = 500,                 -- 20-line pages gg / G scroll
   keys = {
     ["<C-b>"] = false,              -- drop a default map
@@ -70,4 +73,5 @@ then add rift-term-scroll to your `plugins.lua` spec:
 
 Run `:PluginSync` to clone it.
 
-Tested with rift 0.7.8 (`bash tests/buffer.sh`, `bash tests/live.sh`).
+Tested with rift 0.8.0 (`bash tests/buffer.sh`, `bash tests/live.sh`,
+`bash tests/colors.sh`).
