@@ -12,14 +12,14 @@
 -- terminal-normal mode ("tn"), and `k` / `j` scroll at the screen's edges.
 local M = {
   name = "rift-term-scroll",
-  version = "0.3.0",
+  version = "0.4.0",
   api_level = 1,
   options = {
     edge_scroll = { type = "boolean", default = true, desc = "`k` on the top row and `j` on the bottom row scroll the history" },
     buffer_key = { type = "string", default = "<A-a>", desc = "Opens the history as a buffer, from terminal or terminal-normal mode (\"\" for none)" },
     update_ms = { type = "integer", default = 100, desc = "How often the open copy is brought up to date, in ms" },
     jump = { type = "boolean", default = true, desc = "`gg` / `G` scroll to the top / bottom of the history" },
-    bottom_pad = { type = "integer", default = 6, desc = "Blank lines below the copy's text; at the bottom they stay on screen, so the text sits that far up" },
+    bottom_pad = { type = "integer", default = 0, desc = "Extra blank lines below the copy's text; at the bottom they're on screen, so the text sits that far up (and Alt+a moves it)" },
     colors = { type = "boolean", default = true, desc = "The copy keeps the terminal's colors and bold / italic / underline" },
     keys = {
       type = "table",
@@ -93,33 +93,62 @@ function M.bottom() jump(-1) end
 local views = {}
 local update_ms = 100
 local colors = true
-local pad = 6
+local pad = 0
 local NS = "rift-term-scroll"
 local mode = "normal"  -- from ModeChanged, which tells operator-pending apart
 
 -- Term:lines returns at most 5000 rows a call.
 local CHUNK = 5000
 
--- The terminal's whole text: history, then the screen. Trailing spaces go,
--- and so do the blank rows below the shell's cursor. `spans[i]` is line i's
--- colored runs (TermSpan), or nil.
-local function read_all(term)
+-- How rift places a buffer in a window: it keeps the cursor in the middle,
+-- except near the end, where the last line stays on the bottom row. A
+-- plugin's set_scroll is undone on the next frame. So the copy shows what
+-- the terminal showed only through the cursor's line and the copy's length.
+local function view_top(cursor_row, n, rows)
+  -- 0-based count of lines above the window's first row.
+  return math.max(0, math.min(cursor_row - 1 - (rows // 2), n - rows))
+end
+
+-- The terminal's whole text: history, then the screen, one line per row,
+-- blank rows below the prompt included, then `pad` blank lines. Blank rows at
+-- the very top of the history (the shell's start-up leaves one) are left out,
+-- at most `drop` of them; the copy's row i is the terminal's row i + dropped.
+-- Trailing spaces go, except on the shell's cursor row, which keeps the
+-- cells up to and under the cursor (so Normal mode's cursor can sit where
+-- the shell's was). `spans[i]` is line i's colored runs (TermSpan), or nil.
+-- Returns lines, info, spans, text (the last line that isn't blank, at least
+-- the cursor's), dropped.
+local function read_all(term, drop)
   local info = term:info()
   local lines, spans = {}, {}
   local first = 1
+  local crow, ccol = info.cursor.row, info.cursor.col
+  local dropped, leading = 0, true
   while first <= info.lines do
     local last = math.min(first + CHUNK - 1, info.lines)
-    for _, l in ipairs(term:lines(first, last, { limit = CHUNK })) do
-      local n = #lines + 1
-      lines[n] = (l.text:gsub("%s+$", ""))
-      if colors and l.spans[1] then spans[n] = l.spans end
+    for i, l in ipairs(term:lines(first, last, { limit = CHUNK })) do
+      local row = first + i - 1
+      local text = l.text:gsub("%s+$", "")
+      if row == crow and #text <= ccol then
+        text = l.text:sub(1, ccol + 1)
+        text = text .. string.rep(" ", ccol + 1 - #text)
+      end
+      if leading and text == "" and dropped < (drop or 0) and row ~= crow then
+        dropped = dropped + 1
+      else
+        leading = false
+        local n = #lines + 1
+        lines[n] = text
+        if colors and l.spans[1] then spans[n] = l.spans end
+      end
     end
     first = last + 1
   end
-  local keep = math.max(info.cursor.row, 1)
-  while #lines > keep and lines[#lines] == "" do lines[#lines] = nil end
+  local text_n = #lines
+  while text_n > math.max(crow - dropped, 1) and lines[text_n] == "" do text_n = text_n - 1 end
   for _ = 1, pad do lines[#lines + 1] = "" end
-  return lines, info, spans
+  if #lines == 0 then lines[1] = "" end
+  return lines, info, spans, text_n, dropped
 end
 
 -- TermSpan -> decorate style. The terminal and rift name two flags apart.
@@ -154,20 +183,16 @@ local function paint(buf, lines, spans, from, to)
   end
 end
 
--- The bottom of the copy in `win`: the cursor on the last line of text, and
--- the `pad` blank lines under it on screen.
-local function to_bottom(win, n)
-  local last = math.max(n - pad, 1)
-  win:set_cursor({ row = last, col = 0 })
-  local height = win:info().height
-  -- set_scroll's top is a 1-based row. A window shorter than the padding
-  -- still shows the cursor.
-  win:set_scroll(math.max(1, math.min(n - height + 1, last)), 0)
+-- The shell's cursor, as a position in the copy.
+local function shell_cursor(info, lines, dropped)
+  local row = math.max(1, math.min(info.cursor.row - dropped, #lines))
+  return { row = row, col = math.max(0, math.min(info.cursor.col, #lines[row] - 1)) }
 end
 
--- Puts `lines` in the copy, changing only what's different, and keeps the
--- cursor in `win` where it was (or follows the end, if it was on the last line).
-local function show(view, win, lines, spans)
+-- Puts `lines` in the copy, changing only what's different. A cursor that
+-- was on the shell's cursor follows it, so the copy moves the way the
+-- terminal does; anywhere else it stays on its line.
+local function show(view, win, lines, spans, info, text_n, dropped)
   local buf = view.buf
   local old = view.lines
   if buf:info().line_count ~= #old then old = buf:lines() end -- it was edited
@@ -179,6 +204,9 @@ local function show(view, win, lines, spans)
   while last_old >= first and last_new >= first and old[last_old] == lines[last_new] do
     last_old, last_new = last_old - 1, last_new - 1
   end
+  local cur = win:cursor()
+  local follow = view.shell and cur.row == view.shell.row
+  local shell = shell_cursor(info, lines, dropped)
   if last_old >= first or last_new >= first then
     -- Replace at least one line on each side, so it's never a pure insert
     -- or delete.
@@ -189,21 +217,22 @@ local function show(view, win, lines, spans)
         last_old, last_new = last_old + 1, last_new + 1
       end
     end
-    local cur = win:cursor()
-    local follow = cur.row >= #old - pad
-    local top, left = win:scroll()
     buf:set_lines(first, last_old, table.move(lines, first, last_new, 1, {}))
     paint(buf, lines, spans, first, last_new)
-    -- Replacing lines moves the cursor to the end of the new text.
+    -- Replacing lines moves the cursor to the end of the new text, so it's
+    -- always put back.
     if follow then
-      to_bottom(win, #lines)
+      win:set_cursor(shell)
     else
       local row = math.min(cur.row, #lines)
-      win:set_cursor({ row = row, col = math.min(cur.col, #lines[row]) })
-      win:set_scroll(top, left)
+      win:set_cursor({ row = row, col = math.max(0, math.min(cur.col, #lines[row] - 1)) })
     end
+  elseif follow and (shell.row ~= cur.row or shell.col ~= cur.col) then
+    win:set_cursor(shell)
   end
   view.lines = lines
+  view.text_n = text_n
+  view.shell = shell
 end
 
 local function valid(h)
@@ -230,21 +259,22 @@ local function tick()
       if win and term and (win.id ~= rift.win().id or mode == "normal") then
         view.win = win
         view.dirty = false
-        local lines, _, spans = read_all(term)
-        show(view, win, lines, spans)
+        local lines, info, spans, text_n, dropped = read_all(term, view.drop)
+        show(view, win, lines, spans, info, text_n, dropped)
       end
     end
   end
 end
 
--- Where the screen's top row is in `lines`: the place where the rows now
--- on screen appear, newest first. The bottom if they can't be found.
+-- Where the screen's top row is in `lines`: the number of rows above the
+-- place where the rows now on screen appear, newest first. When the terminal
+-- isn't scrolled up, that's its history. The bottom if they can't be found.
 local function screen_top(lines, screen, info)
   local bottom = math.max(info.lines - info.rows, 0)
   for top = math.min(bottom, #lines - 1), 0, -1 do
     local same = true
     for i = 1, #screen do
-      if (lines[top + i] or "") ~= screen[i] then
+      if ((lines[top + i] or ""):gsub("%s+$", "")) ~= screen[i] then
         same = false
         break
       end
@@ -260,12 +290,32 @@ function M.open()
   local term = rift.term.of(term_buf)
   if not term then return end
   local win = rift.win()
+  local live = rift.mode.get() ~= "normal" -- terminal mode, typing into the shell
   local cur = win:cursor()
   -- What's on screen now, scrolled up or not.
   local screen = term_buf:lines()
   for i, l in ipairs(screen) do screen[i] = (l:gsub("%s+$", "")) end
-  local lines, info, spans = read_all(term)
-  local top = screen_top(lines, screen, info)
+  local all, info = read_all(term, 0)
+  local top = screen_top(all, screen, info)
+  -- Blank rows at the top of the history, above the screen, aren't needed.
+  local lines, _, spans, text_n, dropped = read_all(term, top)
+  top = top - dropped
+  local rows = info.rows
+  -- Where the cursor goes: where the shell's is, coming from terminal mode;
+  -- the same place on screen, coming from terminal-normal mode. If rift
+  -- would scroll the copy to show it there, the middle row instead: the
+  -- text stays where it is, and only the cursor moves.
+  local at
+  if live then
+    at = shell_cursor(info, lines, dropped)
+  else
+    local row = math.max(1, math.min(top + cur.row, #lines))
+    at = { row = row, col = math.max(0, math.min(cur.col, #lines[row] - 1)) }
+  end
+  if view_top(at.row, #lines, rows) ~= top then
+    local row = math.max(1, math.min(top + 1 + rows // 2, #lines))
+    at = { row = row, col = math.max(0, math.min(at.col, #lines[row] - 1)) }
+  end
 
   rift.action.run("terminal:exit")
   -- A copy this window had before, if you left it some other way than going
@@ -278,23 +328,33 @@ function M.open()
     end
   end
   local buf = rift.buf.create({ scratch = true, name = "terminal history", lines = lines })
-  views[buf.id] = { buf = buf, term = term_buf, win = win, lines = lines, dirty = false }
+  views[buf.id] = {
+    buf = buf, term = term_buf, win = win, lines = lines, text_n = text_n,
+    drop = dropped, shell = shell_cursor(info, lines, dropped), placed = at.row,
+    dirty = false,
+  }
   paint(buf, lines, spans, 1, #lines)
-  buf:show(win)
+  -- i / a / I / A go straight back, without a frame of the copy in Insert mode.
+  for _, k in ipairs({ "i", "a", "I", "A" }) do
+    rift.map.set("n", k, M.back, { buf = buf, desc = "Go back to the live terminal" })
+  end
   -- Line numbers would push full-width lines past the edge of the window.
   win:set_opt("number", false)
-  local row = math.max(1, math.min(top + cur.row, #lines))
-  -- On the last line of text (where the shell's cursor is, coming from
-  -- terminal mode): start at the bottom, as it'll be once output arrives.
-  local bottom = row >= #lines - pad
-  -- buf:show is queued: until it's applied the window still holds the
-  -- terminal, and set_cursor would check the position against the terminal's
-  -- lines ("position out of range" when that row is shorter there).
+  -- buf:show is queued, and until it's applied set_cursor is checked against
+  -- the terminal's lines. BufEnter comes once it's applied, before the frame
+  -- is drawn, so the copy's first frame already has its cursor in place.
+  local placed = false
+  rift.event.once("BufEnter", function()
+    if valid(win) and valid(buf) and win:buf().id == buf.id then
+      placed = pcall(win.set_cursor, win, at)
+    end
+  end, { buf = buf })
+  buf:show(win)
+  -- In case BufEnter couldn't: a frame late, but in place.
   rift.schedule(function()
-    if not valid(win) or not valid(buf) or win:buf().id ~= buf.id then return end
-    if bottom then return to_bottom(win, #lines) end
-    win:set_cursor({ row = row, col = math.min(cur.col, #(lines[row] or "")) })
-    win:set_scroll(top + 1, 0) -- `top` rows above; set_scroll is 1-based
+    if not placed and valid(win) and valid(buf) and win:buf().id == buf.id then
+      win:set_cursor(at)
+    end
   end)
 end
 
@@ -303,7 +363,7 @@ function M.back()
   local v = views[rift.buf().id]
   if not v then return end
   views[v.buf.id] = nil
-  rift.action.run("mode:normal")
+  if rift.mode.get() ~= "normal" then rift.action.run("mode:normal") end
   if not valid(v.term) then
     rift.notify("That terminal has closed", "info")
     return
@@ -325,14 +385,15 @@ local function setup_buffer(key)
       rift.schedule(M.back)
     end
   end)
-  -- The blank lines at the end aren't a place to be: G, or j past the text,
-  -- lands on the last line of text, with the blank lines under it on screen.
-  -- Visual mode and operators (VG, dG) can still reach them.
+  -- The blank lines under the text aren't a place to be: G, or j past the
+  -- text, lands on the last line of text. Visual mode and operators (VG, dG)
+  -- can still reach them. (Not where Alt+a put the cursor itself.)
   rift.event.on("CursorMoved", function(ev)
     local view = views[ev.buf.id]
-    if not view or mode ~= "normal" or pad == 0 or rift.buf().id ~= ev.buf.id then return end
-    local lines = view.buf:info().line_count
-    if ev.row > lines - pad and lines > pad then to_bottom(rift.win(), lines) end
+    if not view or mode ~= "normal" or rift.buf().id ~= ev.buf.id then return end
+    if ev.row > view.text_n and ev.row ~= view.placed then
+      rift.win():set_cursor({ row = math.max(view.text_n, 1), col = 0 })
+    end
   end)
   rift.event.on("TermOutput", function(ev)
     for _, view in pairs(views) do
